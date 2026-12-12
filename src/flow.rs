@@ -127,6 +127,11 @@ impl Flow {
         self.next_game += 1;
     }
 
+    /// A game is waiting for its replay.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// A replay on disk (`replay_saved`): the upload of the game waiting for it.
     pub fn replay_saved(&mut self, path: &str) -> Option<Action> {
         let (set_id, game_no, g) = self.pending.take()?;

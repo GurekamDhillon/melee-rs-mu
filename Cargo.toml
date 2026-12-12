@@ -7,7 +7,8 @@ publish = false
 description = "melee.rs ladder and bracket plugin for Melee Unlocked (plugin API 2)"
 
 [lib]
-# The DLL is Mods/Plugins/melee_rs/melee_rs.dll (Melee Unlocked loads <folder>/<folder>.dll); rlib for the tests.
+# The library is Mods/Plugins/melee_rs/melee_rs.dll on Windows, melee_rs.so on Linux (Melee Unlocked loads
+# <folder>/<folder>.<dll|so|dylib>; cargo names the Linux file libmelee_rs.so, packaging renames it); rlib for the tests.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
@@ -17,9 +18,9 @@ ed25519-dalek = "2"
 sha2 = "0.10"
 getrandom = "0.2"
 
-[target.'cfg(windows)'.dev-dependencies]
-# tests/load.rs loads the built DLL as the game does
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+[dev-dependencies]
+# tests/load.rs loads the built library as the game does (LoadLibraryExW on Windows, dlopen elsewhere)
+libloading = "0.8"
 
 [profile.release]
 # panics stay inside the plugin: every entry from the game is wrapped in catch_unwind (lib.rs)

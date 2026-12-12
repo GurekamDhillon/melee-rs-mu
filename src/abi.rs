@@ -1,5 +1,6 @@
 //! Melee Unlocked's plugin ABI (`port/runtime/host/mu_plugin.h`, MU_PLUGIN_API 2), field for field. Plain C types
-//! only; the layout tests at the bottom pin the offsets the header gives on x64 Windows.
+//! only; the layout tests at the bottom pin the offsets the header gives on 64-bit targets (the same on x64 Windows
+//! and x86-64 Linux: every field is a u32 pair or a pointer).
 #![allow(non_camel_case_types)]
 
 use std::ffi::{c_char, c_float, c_int, c_uint, c_void};
@@ -8,6 +9,13 @@ pub const MU_PLUGIN_API: u32 = 2;
 pub const MU_DIRECT_REFUSED: c_int = 0;
 pub const MU_DIRECT_SEARCHING: c_int = 1;
 pub const MU_DIRECT_SUGGESTED: c_int = 2;
+
+/// C's `wchar_t`: UTF-16 on Windows, UTF-32 elsewhere. Only API 1's `game_dir`/`plugin_dir` use it; API 2 plugins
+/// read the UTF-8 folders.
+#[cfg(windows)]
+pub type WChar = u16;
+#[cfg(not(windows))]
+pub type WChar = u32;
 
 /// GameCube PAD bits (as `pad_buttons` gives them).
 pub mod pad {
@@ -33,8 +41,8 @@ pub struct MuPluginHost {
     pub imgui_version: *const c_char,
     pub log: Option<unsafe extern "C" fn(*const c_char)>,
     pub test_getenv: Option<unsafe extern "C" fn(*const c_char) -> *const c_char>,
-    pub game_dir: Option<unsafe extern "C" fn() -> *const u16>,
-    pub plugin_dir: Option<unsafe extern "C" fn() -> *const u16>,
+    pub game_dir: Option<unsafe extern "C" fn() -> *const WChar>,
+    pub plugin_dir: Option<unsafe extern "C" fn() -> *const WChar>,
     pub game_window: Option<unsafe extern "C" fn() -> *mut c_void>,
     pub retrace_count: Option<unsafe extern "C" fn() -> u32>,
     pub now_ms: Option<unsafe extern "C" fn() -> u64>,
@@ -55,6 +63,9 @@ pub struct MuPluginHost {
     pub pad_buttons: Option<unsafe extern "C" fn(c_int) -> u32>,
     pub set_pad_action: Option<unsafe extern "C" fn(c_int, u32)>,
     // ---- API 2 ----
+    /// The game's folder and this plugin's folder, UTF-8 (every platform).
+    pub game_dir_utf8: Option<unsafe extern "C" fn() -> *const c_char>,
+    pub plugin_dir_utf8: Option<unsafe extern "C" fn() -> *const c_char>,
     pub scene: Option<unsafe extern "C" fn(*mut u32, *mut u32)>,
     pub online_mode: Option<unsafe extern "C" fn() -> c_int>,
     pub direct_connect: Option<unsafe extern "C" fn(*const c_char) -> c_int>,
@@ -125,8 +136,10 @@ mod layout {
     #[test]
     fn host_table_matches_the_header() {
         // API 1 ends at set_pad_action: 4+4 + 2 strings + 23 function pointers = 8 + 25*8 = 208.
-        assert_eq!(offset_of!(MuPluginHost, scene), 208);
-        assert_eq!(size_of::<MuPluginHost>(), 208 + 8 * 8);
+        assert_eq!(offset_of!(MuPluginHost, game_dir_utf8), 208);
+        // API 2: the two UTF-8 folders, then scene .. text_width (8 services).
+        assert_eq!(offset_of!(MuPluginHost, scene), 224);
+        assert_eq!(size_of::<MuPluginHost>(), 288);
     }
     #[test]
     fn plugin_table_matches_the_header() {

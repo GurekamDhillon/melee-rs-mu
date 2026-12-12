@@ -1,7 +1,6 @@
-//! The built DLL loaded as Melee Unlocked loads it (LoadLibrary, `mu_plugin_api`, `mu_plugin_init` with an API 2
-//! host table), against a ladder site mock on 127.0.0.1: queue from the pad chord, the pairing dials Slippi Direct,
-//! a Direct game's report and its replay make one signed upload the site's way.
-#![cfg(windows)]
+//! The built library loaded as Melee Unlocked loads it (LoadLibrary on Windows, dlopen on Linux; `mu_plugin_api`,
+//! `mu_plugin_init` with an API 2 host table), against a ladder site mock on 127.0.0.1: queue from the pad chord, the
+//! pairing dials Slippi Direct, a Direct game's report and its replay make one signed upload the site's way.
 
 use melee_rs::abi::*;
 use std::collections::HashMap;
@@ -11,7 +10,6 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 static SITE: OnceLock<CString> = OnceLock::new();
 static PADS: AtomicU32 = AtomicU32::new(0);
@@ -28,6 +26,9 @@ unsafe extern "C" fn h_getenv(n: *const c_char) -> *const c_char {
         "MELEE_RS_TEST_BEARER" => c"test-bearer".as_ptr(),
         _ => std::ptr::null(),
     }
+}
+unsafe extern "C" fn h_dir() -> *const c_char {
+    c"/nowhere/Mods/Plugins/melee_rs".as_ptr()
 }
 unsafe extern "C" fn h_scene(ma: *mut u32, mi: *mut u32) {
     unsafe {
@@ -129,19 +130,22 @@ fn loads_queues_dials_and_uploads() {
     let m2 = mock.clone();
     std::thread::spawn(move || serve(l, m2));
 
-    let dll = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("melee_rs.dll");
-    let wide: Vec<u16> = dll.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
-    let m = unsafe { LoadLibraryW(wide.as_ptr()) };
-    assert!(!m.is_null(), "{} loads", dll.display());
-    let api = unsafe { GetProcAddress(m, c"mu_plugin_api".as_ptr() as *const u8) }.expect("mu_plugin_api exported");
-    assert_eq!(unsafe { *(api as *const u32) }, 2);
-    let init: MuPluginInitFn = unsafe { std::mem::transmute(GetProcAddress(m, c"mu_plugin_init".as_ptr() as *const u8).expect("init exported")) };
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+    let dll = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join(format!("{DLL_PREFIX}melee_rs{DLL_SUFFIX}"));
+    // Kept loaded to the end of the test process, as the game keeps it.
+    let lib: &'static libloading::Library =
+        Box::leak(Box::new(unsafe { libloading::Library::new(&dll) }.unwrap_or_else(|e| panic!("{} loads: {e}", dll.display()))));
+    let api: libloading::Symbol<*const u32> = unsafe { lib.get(b"mu_plugin_api\0") }.expect("mu_plugin_api exported");
+    assert_eq!(unsafe { **api }, 2);
+    let init: MuPluginInitFn = *unsafe { lib.get::<MuPluginInitFn>(b"mu_plugin_init\0") }.expect("init exported");
 
     let mut host: MuPluginHost = unsafe { std::mem::zeroed() };
     host.api = 2;
     host.size = std::mem::size_of::<MuPluginHost>() as u32;
     host.log = Some(h_log);
     host.test_getenv = Some(h_getenv);
+    host.game_dir_utf8 = Some(h_dir);
+    host.plugin_dir_utf8 = Some(h_dir);
     host.scene = Some(h_scene);
     host.online_mode = Some(h_online);
     host.direct_connect = Some(h_direct);
@@ -160,7 +164,7 @@ fn loads_queues_dials_and_uploads() {
     // An API 1 game is refused (it has none of the API 2 services).
     let mut old: MuPluginHost = unsafe { std::mem::zeroed() };
     old.api = 1;
-    old.size = std::mem::offset_of!(MuPluginHost, scene) as u32;
+    old.size = std::mem::offset_of!(MuPluginHost, game_dir_utf8) as u32;
     let mut q: MuPlugin = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { init(&old, &mut q) }, 0);
 

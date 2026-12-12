@@ -1,5 +1,5 @@
 //! melee.rs for Melee Unlocked: the ladder inside the game, as a plugin (MU_PLUGIN_API 2; design.md).
-//! Installed as Mods/Plugins/melee_rs/melee_rs.dll. Every call from the game is wrapped so a panic never crosses
+//! Installed as Mods/Plugins/melee_rs/melee_rs.dll (Windows) or melee_rs.so (Linux). Every call from the game is wrapped so a panic never crosses
 //! into it; the game thread never waits on the network (worker.rs).
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -152,7 +152,10 @@ unsafe extern "C" fn game_ended(r: *const MuGameResult) {
             opponent_code: opp.map(|i| s(r.players[i].code)).unwrap_or_default(),
         };
         let q = st.worker.view().queue;
+        let (mode, code) = (g.online_mode, g.opponent_code.clone());
         st.flow.game_ended(&q, g);
+        log(&format!("melee.rs: game ended (online mode {mode}, opponent {}): {}", if code.is_empty() { "unknown" } else { &code },
+            if st.flow.has_pending() { "kept for the set" } else { "not a game of this set" }));
     })
 }
 
@@ -164,7 +167,11 @@ unsafe extern "C" fn replay_saved(path: *const c_char) {
         }
         let p = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
         let Ok(mut st) = st.lock() else { return };
-        if let Some(flow::Action::Upload { set_id, game_no, path, opponent_uid, opponent_code, end }) = st.flow.replay_saved(&p) {
+        let action = st.flow.replay_saved(&p);
+        if action.is_none() {
+            log("melee.rs: replay saved, no set game waiting for it");
+        }
+        if let Some(flow::Action::Upload { set_id, game_no, path, opponent_uid, opponent_code, end }) = action {
             log(&format!("melee.rs: uploading set {set_id} game {game_no}"));
             st.worker.send(worker::Cmd::Upload { set_id, game_no, path, opponent_uid, opponent_code, end });
         }
