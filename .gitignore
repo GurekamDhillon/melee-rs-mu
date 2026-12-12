@@ -1,0 +1,25 @@
+# build outputs
+/target/
+/build/
+/dist/
+*.dll
+*.pdb
+*.lib
+*.exp
+*.obj
+*.dmp
+*.log
+# never commit game or Slippi data
+*.iso
+*.gcm
+*.ciso
+*.rvz
+*.slp
+*.slpz
+user.json
+Slippi/
+Mods/
+# local tokens and keys
+ladder-account.json
+*.key
+.env

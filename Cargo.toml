@@ -1,0 +1,26 @@
+[package]
+name = "melee_rs"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "melee.rs ladder and bracket plugin for Melee Unlocked (plugin API 2)"
+
+[lib]
+# The DLL is Mods/Plugins/melee_rs/melee_rs.dll (Melee Unlocked loads <folder>/<folder>.dll); rlib for the tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json = "1"
+# the install key that signs each game upload (the site's ladder/upload.rs; same scheme as the Rust client's ladder_auth)
+ed25519-dalek = "2"
+sha2 = "0.10"
+getrandom = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+# tests/load.rs loads the built DLL as the game does
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[profile.release]
+# panics stay inside the plugin: every entry from the game is wrapped in catch_unwind (lib.rs)
+lto = "thin"
