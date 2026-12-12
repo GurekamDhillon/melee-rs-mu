@@ -1,11 +1,17 @@
 //! melee.rs for Melee Unlocked: the ladder inside the game, as a plugin (MU_PLUGIN_API 2; design.md).
 //! Installed as Mods/Plugins/melee_rs/melee_rs.dll (Windows) or melee_rs.so (Linux). Every call from the game is wrapped so a panic never crosses
 //! into it; the game thread never waits on the network (worker.rs).
+//!
+//! Threads: every function here runs on the game's threads (tick, draw_overlay, the online row, game_ended on the
+//! game thread; replay_saved possibly on the replay writer's). None of them makes a ladder or network call or reads a
+//! ladder file: they read the worker's last view (`try_view`, a `try_lock`; `State::view` keeps the last copy) and
+//! send it commands. The ladder client itself (melee_ladder's `Client`, with the tokens) exists only on the worker
+//! thread (worker.rs). During a match tick returns at once and the worker neither polls nor uploads.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 pub mod abi;
 pub mod flow;
-pub mod site;
+pub mod ladder;
 pub mod strings;
 pub mod worker;
 
@@ -44,9 +50,17 @@ fn test_env(name: &str) -> Option<String> {
     (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()).filter(|s| !s.is_empty())
 }
 
+/// A test setting is there at all, even empty (so an empty test site never falls back to the real one).
+fn test_env_set(name: &str) -> bool {
+    let (Some(h), Ok(c)) = (host(), CString::new(name)) else { return false };
+    h.test_getenv.is_some_and(|f| !unsafe { f(c.as_ptr()) }.is_null())
+}
+
 struct State {
     flow: flow::Flow,
     worker: worker::Worker,
+    /// The worker's last view as this thread last read it (a frame where the worker is writing it keeps this copy).
+    view: worker::View,
     /// The pads as of the last tick (for presses).
     pads_was: u32,
     line: CString,
@@ -101,7 +115,11 @@ unsafe extern "C" fn tick() {
         if fight {
             return; // nothing during a match: no dial, no input, no work
         }
-        let v = st.worker.view();
+        if let Some(v) = st.worker.try_view() {
+            st.view = v;
+        }
+        let v = st.view.clone();
+        let now = ladder::auth::now_unix();
         // Z held + D-pad Up pressed (any port): queue / leave (DRAFT control, owner to approve). While Z is held the
         // D-pad Up stays the plugin's.
         let pads = (0..4).map(|p| h.pad_buttons.map_or(0, |f| unsafe { f(p) })).fold(0, |a, b| a | b);
@@ -112,8 +130,8 @@ unsafe extern "C" fn tick() {
         }
         if v.signed_in && pads & pad::Z != 0 && pressed & pad::DPAD_UP != 0 {
             match v.queue {
-                site::Queue::Idle | site::Queue::Cooldown { .. } => st.worker.send(worker::Cmd::Join),
-                site::Queue::Queued { .. } => st.worker.send(worker::Cmd::Leave),
+                ladder::Queue::Idle | ladder::Queue::Cooldown { .. } => st.worker.send(worker::Cmd::Join),
+                ladder::Queue::Queued { .. } => st.worker.send(worker::Cmd::Leave),
                 _ => {}
             }
         }
@@ -132,10 +150,10 @@ unsafe extern "C" fn tick() {
                 flow::Action::Upload { .. } => {}
             }
         }
-        let line = flow::status_line(v.signed_in, &v.queue, st.flow.dial_answer, online, v.fault);
+        let line = flow::status_line(v.signed_in, &v.queue, st.flow.dial_answer, online, v.fault, now);
         st.line = CString::new(line).unwrap_or_default();
         // The Online menu rows follow the same state.
-        let (ladder_hint, _) = flow::ladder_row(v.signed_in, &v.queue, st.flow.dial_answer, online, v.fault);
+        let (ladder_hint, _) = flow::ladder_row(v.signed_in, &v.queue, st.flow.dial_answer, online, v.fault, now);
         let (brackets_hint, brackets_on) = flow::brackets_row(&v.queue);
         let st = &mut *st;
         row_show(h, st.rows.ladder, &mut st.rows.shown[0], ladder_hint, true);
@@ -180,7 +198,7 @@ unsafe extern "C" fn game_ended(r: *const MuGameResult) {
             opponent_uid: opp.map(|i| s(r.players[i].uid)).unwrap_or_default(),
             opponent_code: opp.map(|i| s(r.players[i].code)).unwrap_or_default(),
         };
-        let q = st.worker.view().queue;
+        let q = st.view.queue.clone();
         let (mode, code) = (g.online_mode, g.opponent_code.clone());
         st.flow.game_ended(&q, g);
         log(&format!("melee.rs: game ended (online mode {mode}, opponent {}): {}", if code.is_empty() { "unknown" } else { &code },
@@ -213,11 +231,14 @@ unsafe extern "C" fn online_row_chosen(row: c_int) {
     guard((), || {
         let Some(st) = STATE.get() else { return };
         let Ok(mut st) = st.lock() else { return };
-        let v = st.worker.view();
+        let v = st.view.clone();
         if Some(row) == st.rows.ladder {
-            let (_, press) = flow::ladder_row(v.signed_in, &v.queue, st.flow.dial_answer, -1, v.fault);
+            let (_, press) = flow::ladder_row(v.signed_in, &v.queue, st.flow.dial_answer, -1, v.fault, ladder::auth::now_unix());
             log(&format!("melee.rs: Ladder row chosen: {press:?}"));
             match press {
+                // (the worker opens the browser and waits for the redirect; this thread only asks)
+                flow::RowPress::SignIn if !v.signing_in => st.worker.send(worker::Cmd::SignIn),
+                flow::RowPress::SignIn => {}
                 flow::RowPress::Join => st.worker.send(worker::Cmd::Join),
                 flow::RowPress::Leave => st.worker.send(worker::Cmd::Leave),
                 flow::RowPress::Nothing => {}
@@ -255,13 +276,16 @@ pub unsafe extern "C" fn mu_plugin_init(h: *const MuPluginHost, out: *mut MuPlug
         if HOST.set(Host(h)).is_err() {
             return 0;
         }
-        // This pass: a loopback test site and a test bearer only (design.md "Auth": the real sign-in comes with the
-        // shared ladder crate). Unset: signed out, nothing contacted.
-        let account = match (test_env("MELEE_RS_TEST_SITE").and_then(|s| site::Base::loopback(&s)), test_env("MELEE_RS_TEST_BEARER")) {
-            (Some(base), Some(bearer)) => Some(worker::Account { base, bearer }),
-            _ => None,
+        // The site (ladder.rs): staging by default, production one switch away, the account in the shared file. Tests
+        // (test_getenv, never under a YouGame session): a loopback site and a test account file instead; a bad test
+        // setting leaves the plugin signed out rather than reaching a real site. Only data here: the worker reads the
+        // account file and makes every call on its own thread.
+        let config = if test_env_set("MELEE_RS_TEST_SITE") {
+            test_env("MELEE_RS_TEST_SITE").zip(test_env("MELEE_RS_TEST_ACCOUNT")).and_then(|(site, a)| ladder::Config::loopback(&site, a.into()))
+        } else {
+            ladder::Config::real()
         };
-        let worker = worker::Worker::start(account, log);
+        let worker = worker::Worker::start(config, log);
         let mut rows = Rows::default();
         if let (true, Some(add)) = (has_rows, hr.online_row_add) {
             let add_row = |label: &str, hint: &str, enabled: bool| {
@@ -273,7 +297,7 @@ pub unsafe extern "C" fn mu_plugin_init(h: *const MuPluginHost, out: *mut MuPlug
             rows.brackets = add_row(strings::DRAFT_BRACKETS_ROW, strings::DRAFT_BRACKETS_CLOSED, false);
             rows.shown = [(strings::SIGNED_OUT.to_string(), true), (strings::DRAFT_BRACKETS_CLOSED.to_string(), false)];
         }
-        let _ = STATE.set(Mutex::new(State { flow: flow::Flow::new(), worker, pads_was: 0, line: CString::default(), rows }));
+        let _ = STATE.set(Mutex::new(State { flow: flow::Flow::new(), worker, view: worker::View::default(), pads_was: 0, line: CString::default(), rows }));
         let p = MuPlugin {
             api: MU_PLUGIN_API,
             size: std::mem::size_of::<MuPlugin>() as u32,

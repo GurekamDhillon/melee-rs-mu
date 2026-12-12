@@ -2,6 +2,8 @@
 //! `mu_plugin_init` with an API 2 host table), against a ladder site mock on 127.0.0.1: queue from the pad chord, the
 //! pairing dials Slippi Direct, a Direct game's report and its replay make one signed upload the site's way. Queueing
 //! goes through the plugin's row in Melee's Online menu (online_row_add / online_row_chosen), as a player's A on it.
+//! The site calls are the shared melee_ladder crate's (`Base::loopback(port)`: plain http to 127.0.0.1 only), signed in
+//! with a test account file in a temp folder (never the player's own). Nothing here reaches a real site.
 
 use melee_rs::abi::*;
 use std::collections::HashMap;
@@ -13,6 +15,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static SITE: OnceLock<CString> = OnceLock::new();
+static ACCOUNT: OnceLock<CString> = OnceLock::new();
+/// The test account's token (JWT-shaped, as the crate wants a bearer): it must never reach the game's log.
+const BEARER: &str = "test-header.test-payload-0123456789.test-sig";
+static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PADS: AtomicU32 = AtomicU32::new(0);
 static ONLINE: AtomicI32 = AtomicI32::new(-1);
 static DIALED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -21,12 +27,14 @@ static WITHHELD: AtomicU32 = AtomicU32::new(0);
 static ROWS: Mutex<Vec<(String, String, bool)>> = Mutex::new(Vec::new());
 
 unsafe extern "C" fn h_log(t: *const c_char) {
-    println!("  game log: {}", unsafe { CStr::from_ptr(t) }.to_string_lossy());
+    let t = unsafe { CStr::from_ptr(t) }.to_string_lossy().into_owned();
+    println!("  game log: {t}");
+    LOG.lock().unwrap().push(t);
 }
 unsafe extern "C" fn h_getenv(n: *const c_char) -> *const c_char {
     match unsafe { CStr::from_ptr(n) }.to_str().unwrap_or("") {
         "MELEE_RS_TEST_SITE" => SITE.get().map_or(std::ptr::null(), |s| s.as_ptr()),
-        "MELEE_RS_TEST_BEARER" => c"test-bearer".as_ptr(),
+        "MELEE_RS_TEST_ACCOUNT" => ACCOUNT.get().map_or(std::ptr::null(), |s| s.as_ptr()),
         _ => std::ptr::null(),
     }
 }
@@ -80,7 +88,11 @@ unsafe extern "C" fn h_width(_: c_float, t: *const c_char) -> c_float {
 #[derive(Default)]
 struct Mock {
     queued: bool,
+    /// The queue status polls (the presence): their request lines.
     presence: Vec<String>,
+    /// The stage pick's deadline once the first game is in (the loser of game 1 picks game 2).
+    pick_deadline: i64,
+    key_label: String,
     games: Vec<(HashMap<String, String>, Vec<u8>)>,
     public_key: String,
 }
@@ -107,14 +119,21 @@ fn serve(l: TcpListener, m: Arc<Mutex<Mock>>) {
         };
         let line = head.lines().next().unwrap_or("").to_string();
         let headers: HashMap<String, String> = head.lines().skip(1).filter_map(|l| l.split_once(": ")).map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer test-bearer"));
+        assert_eq!(headers.get("Authorization").cloned(), Some(format!("Bearer {BEARER}")));
         let mut mk = m.lock().unwrap();
-        let (status, answer) = if line.starts_with("POST /ladder/api/presence") {
+        const RULESET: &str = r#""ruleset":{"best_of":3,"stocks":4,"timer_secs":480,"legal_stages":[2,3,8,28,31,32]}"#;
+        let (status, answer) = if line.starts_with("GET /ladder/api/me ") {
+            (200, r#"{"account_id":5,"name":"Me","code":"ME#1","queue":{"state":"idle"}}"#.to_string())
+        } else if line.starts_with("GET /ladder/api/queue") {
             mk.presence.push(line.clone());
-            if mk.queued {
-                (200, r#"{"state":"matched","set_id":7,"opponent":"Bo","opponent_code":"BO#2","best_of":3,"wins":[0,0],"ruleset":{"best_of":3,"stocks":4,"timer_secs":480,"legal_stages":[2,3,8,28,31,32]}}"#.to_string())
-            } else {
+            if !mk.queued {
                 (200, r#"{"state":"idle"}"#.to_string())
+            } else if mk.games.is_empty() {
+                // game 1: the site drew the stage (the rule's flat fields, site 877ce72)
+                (200, format!(r#"{{"state":"matched","set_id":7,"opponent":"Bo","opponent_code":"BO#2","best_of":3,"wins":[0,0],{RULESET},"stage_rule":"random_then_loser_picks","stage_rev":1,"stage_game":1,"chosen_stage":31,"picker":null,"pick_deadline":null,"excluded_stages":[]}}"#))
+            } else {
+                // game 2: this player won game 1, so the opponent (its loser) picks, on the site's clock
+                (200, format!(r#"{{"state":"matched","set_id":7,"opponent":"Bo","opponent_code":"BO#2","best_of":3,"wins":[1,0],{RULESET},"stage_rule":"random_then_loser_picks","stage_rev":3,"stage_game":2,"chosen_stage":null,"picker":"opponent","pick_deadline":{},"excluded_stages":[]}}"#, mk.pick_deadline))
             }
         } else if line.starts_with("POST /ladder/api/queue") {
             mk.queued = true;
@@ -122,6 +141,7 @@ fn serve(l: TcpListener, m: Arc<Mutex<Mock>>) {
         } else if line.starts_with("POST /ladder/api/keys") {
             let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
             mk.public_key = j["public_key"].as_str().unwrap().to_string();
+            mk.key_label = j["label"].as_str().unwrap().to_string();
             (200, r#"{"id":1}"#.to_string())
         } else if line.starts_with("POST /ladder/api/games") {
             mk.games.push((headers, body));
@@ -147,7 +167,15 @@ fn wait(what: &str, f: impl Fn() -> bool, tick: unsafe extern "C" fn()) {
 fn loads_queues_dials_and_uploads() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     SITE.set(CString::new(l.local_addr().unwrap().to_string()).unwrap()).unwrap();
-    let mock = Arc::new(Mutex::new(Mock::default()));
+    // The signed-in test account, in a temp folder (the install key is kept beside it).
+    let dir = std::env::temp_dir().join(format!("melee_rs_load_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let account = dir.join("ladder-account.json");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    std::fs::write(&account, format!(r#"{{"refresh_token":"","access_token":"{BEARER}","id_token":"","expires_at":{}}}"#, now + 3600)).unwrap();
+    ACCOUNT.set(CString::new(account.to_string_lossy().into_owned()).unwrap()).unwrap();
+    let mock = Arc::new(Mutex::new(Mock { pick_deadline: now + 600, ..Mock::default() }));
     let m2 = mock.clone();
     std::thread::spawn(move || serve(l, m2));
 
@@ -213,8 +241,6 @@ fn loads_queues_dials_and_uploads() {
     // The Direct game: online, then its report and its replay.
     ONLINE.store(2, Ordering::Relaxed);
     unsafe { tick() };
-    let dir = std::env::temp_dir().join(format!("melee_rs_load_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
     let replay = dir.join("Game_20261211T120000.slp");
     std::fs::write(&replay, b"{U\x03raw[$U#l\0\0\0\0 not a real replay").unwrap();
     let me = CString::new("uidA").unwrap();
@@ -247,17 +273,13 @@ fn loads_queues_dials_and_uploads() {
     assert_eq!((get("X-Ladder-Set").as_str(), get("X-Ladder-Game").as_str(), get("X-Ladder-End").as_str()), ("7", "1", "game"));
     assert_eq!((get("X-Ladder-Opponent-Uid").as_str(), get("X-Ladder-Opponent-Code").as_str()), ("uidB", "BO#2"));
     assert_eq!(body.as_slice(), std::fs::read(&replay).unwrap().as_slice());
-    // The signature verifies against the registered key, over the site's message.
-    let msg = melee_rs::site::upload_message(
-        &melee_rs::site::sha256_hex(body),
-        7,
-        1,
-        get("X-Ladder-Time").parse().unwrap(),
-        &get("X-Ladder-Nonce"),
-        "uidB",
-        "BO#2",
-        "game",
-    );
+    assert_eq!(mk.key_label, "Melee Unlocked");
+    // The signature verifies against the registered key, over the site's message (ladder/upload.rs, written out here).
+    let sha: String = {
+        use sha2::Digest;
+        sha2::Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let msg = format!("melee-rs ladder upload v1\n{sha}\n7\n1\n{}\n{}\nuidB\nBO#2\ngame", get("X-Ladder-Time"), get("X-Ladder-Nonce"));
     let unhex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
     let pk: [u8; 32] = unhex(&mk.public_key).try_into().unwrap();
     let sig: [u8; 64] = unhex(&get("X-Ladder-Signature")).try_into().unwrap();
@@ -265,5 +287,20 @@ fn loads_queues_dials_and_uploads() {
     ed25519_dalek::VerifyingKey::from_bytes(&pk).unwrap().verify(msg.as_bytes(), &ed25519_dalek::Signature::from_bytes(&sig)).expect("the site would verify it");
     assert!(mk.presence.iter().all(|l| !l.contains("busy=1")), "the set's own Direct is never busy");
     drop(mk);
+    assert!(dir.join("ladder-key.json").exists(), "the install key is kept beside the account file");
+
+    // The next game's stage: the opponent lost game 1 and picks on the site's set page; the row shows the pick's clock
+    // and Direct is still pre-filled for game 2.
+    ONLINE.store(-1, Ordering::Relaxed);
+    wait("the pick's clock", || row(0).1.starts_with("Matched Bo BO#2 1-0 - ") && row(0).1.ends_with(" - Online > Direct"), tick);
+    let hint = row(0).1;
+    let clock = hint.trim_start_matches("Matched Bo BO#2 1-0 - ").trim_end_matches(" - Online > Direct");
+    let (m, s) = clock.split_once(':').unwrap_or_else(|| panic!("a m:ss clock in {hint:?}"));
+    assert!((9..=10).contains(&m.parse::<i64>().unwrap()) && s.len() == 2, "{hint}");
+    assert_eq!(*DIALED.lock().unwrap(), vec!["BO#2".to_string(), "BO#2".to_string()], "dialed again for game 2");
+    let log = LOG.lock().unwrap();
+    assert!(log.iter().any(|l| l.contains("stage rule random_then_loser_picks rev 3 game 2: chosen none, picker the opponent")), "the rule's state is logged");
+    assert!(log.iter().all(|l| !l.contains(BEARER) && !l.contains("test-payload")), "no token in the game's log");
+    drop(log);
     let _ = std::fs::remove_dir_all(&dir);
 }

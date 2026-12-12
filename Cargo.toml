@@ -12,15 +12,18 @@ description = "melee.rs ladder and bracket plugin for Melee Unlocked (plugin API
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-serde_json = "1"
-# the install key that signs each game upload (the site's ladder/upload.rs; same scheme as the Rust client's ladder_auth)
-ed25519-dalek = "2"
-sha2 = "0.10"
-getrandom = "0.2"
+# The shared ladder client (the game's own: rust/melee_ladder in GurekamDhillon/melee, branch rust-port): the site's API
+# over TLS, the sign-in (OAuth PKCE, loopback redirect), the account and install-key files, the queue status, the
+# stage rule, the signed game upload. Pinned by rev; `real-net` is its TLS (rustls + ring + webpki roots).
+melee_ladder = { git = "https://github.com/GurekamDhillon/melee", rev = "28bea1b53b1e0ef749f999749539978f792e61b5", features = ["real-net"] }
 
 [dev-dependencies]
 # tests/load.rs loads the built library as the game does (LoadLibraryExW on Windows, dlopen elsewhere)
 libloading = "0.8"
+# tests/load.rs: the loopback site mock reads the key registration and checks the upload's signature as the site does
+serde_json = "1"
+ed25519-dalek = "2"
+sha2 = "0.10"
 
 [profile.release]
 # panics stay inside the plugin: every entry from the game is wrapped in catch_unwind (lib.rs)
