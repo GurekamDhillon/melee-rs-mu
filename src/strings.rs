@@ -34,5 +34,17 @@ pub const DRAFT_REPORTED: &str = "Reported";
 /// DRAFT: a game's upload failed and will be retried.
 pub const DRAFT_REPORT_RETRY: &str = "Report pending";
 
+// Approved by the owner on Dec 11: DRAFT_DIRECT_HINT, DRAFT_CHORD_HINT, DRAFT_REPORTED, DRAFT_REPORT_RETRY (the names
+// stay as they are). Still DRAFT (Phase B, the Online menu rows):
+/// DRAFT: the ladder's row in Melee's Online menu (Slippi page).
+pub const DRAFT_LADDER_ROW: &str = "melee.rs Ladder";
+/// DRAFT: the brackets' row in Melee's Online menu (Slippi page).
+pub const DRAFT_BRACKETS_ROW: &str = "melee.rs Brackets";
+/// DRAFT: the row hint's control, before the action label ("A: Queue", "A: Leave queue").
+pub const DRAFT_ROW_PRESS: &str = "A:";
+/// DRAFT: the brackets row's hint while there is no bracket set (the row is locked then).
+pub const DRAFT_BRACKETS_CLOSED: &str = "Not open yet";
+
 /// Every DRAFT string (for the approval list and a test that none slips into the approved set).
-pub const DRAFTS: &[&str] = &[DRAFT_DIRECT_HINT, DRAFT_CHORD_HINT, DRAFT_REPORTED, DRAFT_REPORT_RETRY];
+pub const DRAFTS: &[&str] = &[DRAFT_DIRECT_HINT, DRAFT_CHORD_HINT, DRAFT_REPORTED, DRAFT_REPORT_RETRY, DRAFT_LADDER_ROW,
+    DRAFT_BRACKETS_ROW, DRAFT_ROW_PRESS, DRAFT_BRACKETS_CLOSED];

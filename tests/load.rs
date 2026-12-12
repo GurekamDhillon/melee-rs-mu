@@ -1,6 +1,7 @@
 //! The built library loaded as Melee Unlocked loads it (LoadLibrary on Windows, dlopen on Linux; `mu_plugin_api`,
 //! `mu_plugin_init` with an API 2 host table), against a ladder site mock on 127.0.0.1: queue from the pad chord, the
-//! pairing dials Slippi Direct, a Direct game's report and its replay make one signed upload the site's way.
+//! pairing dials Slippi Direct, a Direct game's report and its replay make one signed upload the site's way. Queueing
+//! goes through the plugin's row in Melee's Online menu (online_row_add / online_row_chosen), as a player's A on it.
 
 use melee_rs::abi::*;
 use std::collections::HashMap;
@@ -16,6 +17,8 @@ static PADS: AtomicU32 = AtomicU32::new(0);
 static ONLINE: AtomicI32 = AtomicI32::new(-1);
 static DIALED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static WITHHELD: AtomicU32 = AtomicU32::new(0);
+/// The Online menu rows the plugin added: (label, hint, enabled).
+static ROWS: Mutex<Vec<(String, String, bool)>> = Mutex::new(Vec::new());
 
 unsafe extern "C" fn h_log(t: *const c_char) {
     println!("  game log: {}", unsafe { CStr::from_ptr(t) }.to_string_lossy());
@@ -49,6 +52,24 @@ unsafe extern "C" fn h_pads(port: c_int) -> u32 {
 }
 unsafe extern "C" fn h_withhold(b: u32) {
     WITHHELD.store(b, Ordering::Relaxed);
+}
+fn text(p: *const c_char) -> Option<String> {
+    (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+}
+unsafe extern "C" fn h_row_add(label: *const c_char, hint: *const c_char, enabled: c_int) -> c_int {
+    let mut rows = ROWS.lock().unwrap();
+    rows.push((text(label).unwrap_or_default(), text(hint).unwrap_or_default(), enabled != 0));
+    rows.len() as c_int - 1
+}
+unsafe extern "C" fn h_row_set(row: c_int, label: *const c_char, hint: *const c_char, enabled: c_int) {
+    let mut rows = ROWS.lock().unwrap();
+    let r = &mut rows[row as usize];
+    if let Some(l) = text(label) { r.0 = l; }
+    if let Some(h) = text(hint) { r.1 = h; }
+    if enabled >= 0 { r.2 = enabled != 0; }
+}
+fn row(i: usize) -> (String, String, bool) {
+    ROWS.lock().unwrap()[i].clone()
 }
 unsafe extern "C" fn h_rect(_: c_float, _: c_float, _: c_float, _: c_float, _: u32, _: c_float) {}
 unsafe extern "C" fn h_text(_: c_float, _: c_float, _: u32, _: c_float, _: *const c_char) {}
@@ -155,6 +176,8 @@ fn loads_queues_dials_and_uploads() {
     host.draw_rect = Some(h_rect);
     host.draw_text = Some(h_text);
     host.text_width = Some(h_width);
+    host.online_row_add = Some(h_row_add);
+    host.online_row_set = Some(h_row_set);
     let host = Box::leak(Box::new(host));
     let mut p: MuPlugin = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { init(host, &mut p) }, 1);
@@ -168,15 +191,22 @@ fn loads_queues_dials_and_uploads() {
     let mut q: MuPlugin = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { init(&old, &mut q) }, 0);
 
+    // Its two rows on the Online menu: Ladder open (Signed out until the site answers), Brackets locked.
+    assert_eq!(row(0), ("melee.rs Ladder".into(), "Signed out".into(), true));
+    assert_eq!(row(1), ("melee.rs Brackets".into(), "Not open yet".into(), false));
     wait("the first presence", || !mock.lock().unwrap().presence.is_empty(), tick);
-    // Z held, D-pad Up pressed: queue.
+    wait("the Ladder row says Idle", || row(0).1 == "Idle - A: Queue", tick);
+    // Z held: D-pad Up is the plugin's (Z + Up stays the shortcut).
     PADS.store(pad::Z, Ordering::Relaxed);
     unsafe { tick() };
     assert_eq!(WITHHELD.load(Ordering::Relaxed), pad::DPAD_UP, "Up is the plugin's while Z is held");
-    PADS.store(pad::Z | pad::DPAD_UP, Ordering::Relaxed);
-    unsafe { tick() };
     PADS.store(0, Ordering::Relaxed);
+    unsafe { tick() };
+    // A on the Ladder row: queue.
+    unsafe { p.online_row_chosen.unwrap()(0) };
     wait("queued and matched, then dialed", || !DIALED.lock().unwrap().is_empty(), tick);
+    wait("the Ladder row shows the set", || row(0).1 == "Matched Bo BO#2 0-0 - Online > Direct", tick);
+    assert_eq!(row(1), ("melee.rs Brackets".into(), "Not open yet".into(), false), "a ladder set is not a bracket set");
     assert_eq!(*DIALED.lock().unwrap(), vec!["BO#2".to_string()]);
     assert_eq!(WITHHELD.load(Ordering::Relaxed), 0);
 

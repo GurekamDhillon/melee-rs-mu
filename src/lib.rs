@@ -50,6 +50,29 @@ struct State {
     /// The pads as of the last tick (for presses).
     pads_was: u32,
     line: CString,
+    /// The Online menu rows (games from 1.0.75): their ids and what each shows now (hint, enabled). The Ladder row is
+    /// always open (its hint says Signed out); the Brackets row only while the site has a bracket set for this player
+    /// (Melee does not draw a locked row, so until then it is not on the menu).
+    rows: Rows,
+}
+
+#[derive(Default)]
+struct Rows {
+    ladder: Option<c_int>,
+    brackets: Option<c_int>,
+    shown: [(String, bool); 2],
+}
+
+/// `online_row_set` when a row's hint or lock changed.
+fn row_show(h: &MuPluginHost, id: Option<c_int>, shown: &mut (String, bool), hint: String, enabled: bool) {
+    let (Some(id), Some(set)) = (id, h.online_row_set) else { return };
+    if shown.0 == hint && shown.1 == enabled {
+        return;
+    }
+    if let Ok(c) = CString::new(hint.as_str()) {
+        unsafe { set(id, std::ptr::null(), c.as_ptr(), enabled as c_int) };
+    }
+    *shown = (hint, enabled);
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -111,6 +134,12 @@ unsafe extern "C" fn tick() {
         }
         let line = flow::status_line(v.signed_in, &v.queue, st.flow.dial_answer, online, v.fault);
         st.line = CString::new(line).unwrap_or_default();
+        // The Online menu rows follow the same state.
+        let (ladder_hint, _) = flow::ladder_row(v.signed_in, &v.queue, st.flow.dial_answer, online, v.fault);
+        let (brackets_hint, brackets_on) = flow::brackets_row(&v.queue);
+        let st = &mut *st;
+        row_show(h, st.rows.ladder, &mut st.rows.shown[0], ladder_hint, true);
+        row_show(h, st.rows.brackets, &mut st.rows.shown[1], brackets_hint, brackets_on);
     })
 }
 
@@ -178,6 +207,28 @@ unsafe extern "C" fn replay_saved(path: *const c_char) {
     })
 }
 
+/// A row of ours chosen on the Online menu (game thread). Ladder: queue, or leave while queued (as Z + Up). Brackets:
+/// dial the bracket set's opponent again.
+unsafe extern "C" fn online_row_chosen(row: c_int) {
+    guard((), || {
+        let Some(st) = STATE.get() else { return };
+        let Ok(mut st) = st.lock() else { return };
+        let v = st.worker.view();
+        if Some(row) == st.rows.ladder {
+            let (_, press) = flow::ladder_row(v.signed_in, &v.queue, st.flow.dial_answer, -1, v.fault);
+            log(&format!("melee.rs: Ladder row chosen: {press:?}"));
+            match press {
+                flow::RowPress::Join => st.worker.send(worker::Cmd::Join),
+                flow::RowPress::Leave => st.worker.send(worker::Cmd::Leave),
+                flow::RowPress::Nothing => {}
+            }
+        } else if Some(row) == st.rows.brackets && flow::brackets_row(&v.queue).1 {
+            log("melee.rs: Brackets row chosen: dialing the set's opponent again");
+            st.flow.redial();
+        }
+    })
+}
+
 unsafe extern "C" fn shutdown() {
     guard((), || {
         if let Some(Ok(st)) = STATE.get().map(|s| s.lock()) {
@@ -196,9 +247,11 @@ static NAME: &CStr = c"melee.rs";
 pub unsafe extern "C" fn mu_plugin_init(h: *const MuPluginHost, out: *mut MuPlugin) -> c_int {
     guard(0, || {
         let (Some(hr), false) = (unsafe { h.as_ref() }, out.is_null()) else { return 0 };
-        if hr.api < 2 || (hr.size as usize) < std::mem::size_of::<MuPluginHost>() {
+        if hr.api < 2 || (hr.size as usize) < HOST_SIZE_BEFORE_ROWS {
             return 0; // a game with no plugin API 2
         }
+        // The Online menu rows: games from 1.0.75 (an older API 2 game has the strip and Z + Up only).
+        let has_rows = hr.size as usize >= std::mem::size_of::<MuPluginHost>();
         if HOST.set(Host(h)).is_err() {
             return 0;
         }
@@ -209,7 +262,18 @@ pub unsafe extern "C" fn mu_plugin_init(h: *const MuPluginHost, out: *mut MuPlug
             _ => None,
         };
         let worker = worker::Worker::start(account, log);
-        let _ = STATE.set(Mutex::new(State { flow: flow::Flow::new(), worker, pads_was: 0, line: CString::default() }));
+        let mut rows = Rows::default();
+        if let (true, Some(add)) = (has_rows, hr.online_row_add) {
+            let add_row = |label: &str, hint: &str, enabled: bool| {
+                let (l, t) = (CString::new(label).ok()?, CString::new(hint).ok()?);
+                let id = unsafe { add(l.as_ptr(), t.as_ptr(), enabled as c_int) };
+                (id >= 0).then_some(id)
+            };
+            rows.ladder = add_row(strings::DRAFT_LADDER_ROW, strings::SIGNED_OUT, true);
+            rows.brackets = add_row(strings::DRAFT_BRACKETS_ROW, strings::DRAFT_BRACKETS_CLOSED, false);
+            rows.shown = [(strings::SIGNED_OUT.to_string(), true), (strings::DRAFT_BRACKETS_CLOSED.to_string(), false)];
+        }
+        let _ = STATE.set(Mutex::new(State { flow: flow::Flow::new(), worker, pads_was: 0, line: CString::default(), rows }));
         let p = MuPlugin {
             api: MU_PLUGIN_API,
             size: std::mem::size_of::<MuPlugin>() as u32,
@@ -230,6 +294,7 @@ pub unsafe extern "C" fn mu_plugin_init(h: *const MuPluginHost, out: *mut MuPlug
             shutdown: Some(shutdown),
             game_ended: Some(game_ended),
             replay_saved: Some(replay_saved),
+            online_row_chosen: Some(online_row_chosen),
         };
         unsafe { out.write(p) };
         log("melee.rs: loaded");

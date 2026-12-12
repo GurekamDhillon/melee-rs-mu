@@ -74,7 +74,15 @@ pub struct MuPluginHost {
     pub draw_rect: Option<unsafe extern "C" fn(c_float, c_float, c_float, c_float, u32, c_float)>,
     pub draw_text: Option<unsafe extern "C" fn(c_float, c_float, u32, c_float, *const c_char)>,
     pub text_width: Option<unsafe extern "C" fn(c_float, *const c_char) -> c_float>,
+    // ---- API 2, games from 1.0.75: rows in Melee's own Online menu (check `size` before using) ----
+    /// A row on the Online menu's Slippi page (label, hint or null, enabled): its id, -1 when refused.
+    pub online_row_add: Option<unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> c_int>,
+    /// Changes a row (null keeps the label / hint, enabled < 0 keeps the lock).
+    pub online_row_set: Option<unsafe extern "C" fn(c_int, *const c_char, *const c_char, c_int)>,
 }
+
+/// The host table before the Online menu rows (an API 2 game before 1.0.75): the least this plugin needs.
+pub const HOST_SIZE_BEFORE_ROWS: usize = std::mem::offset_of!(MuPluginHost, online_row_add);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +133,8 @@ pub struct MuPlugin {
     // ---- API 2 ----
     pub game_ended: Option<unsafe extern "C" fn(*const MuGameResult)>,
     pub replay_saved: Option<unsafe extern "C" fn(*const c_char)>,
+    /// A row this plugin added was chosen on the Online menu (game thread).
+    pub online_row_chosen: Option<unsafe extern "C" fn(c_int)>,
 }
 
 pub type MuPluginInitFn = unsafe extern "C" fn(*const MuPluginHost, *mut MuPlugin) -> c_int;
@@ -139,13 +149,16 @@ mod layout {
         assert_eq!(offset_of!(MuPluginHost, game_dir_utf8), 208);
         // API 2: the two UTF-8 folders, then scene .. text_width (8 services).
         assert_eq!(offset_of!(MuPluginHost, scene), 224);
-        assert_eq!(size_of::<MuPluginHost>(), 288);
+        // The Online menu rows (games from 1.0.75): two more services.
+        assert_eq!(HOST_SIZE_BEFORE_ROWS, 288);
+        assert_eq!(size_of::<MuPluginHost>(), 304);
     }
     #[test]
     fn plugin_table_matches_the_header() {
         // API 1 ends at shutdown: 4+4 + 3 strings + 12 callbacks = 8 + 15*8 = 128.
         assert_eq!(offset_of!(MuPlugin, game_ended), 128);
-        assert_eq!(size_of::<MuPlugin>(), 144);
+        assert_eq!(offset_of!(MuPlugin, online_row_chosen), 144);
+        assert_eq!(size_of::<MuPlugin>(), 152);
     }
     #[test]
     fn game_result_matches_the_header() {

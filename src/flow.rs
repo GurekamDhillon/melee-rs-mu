@@ -127,6 +127,11 @@ impl Flow {
         self.next_game += 1;
     }
 
+    /// Dial the set's opponent again on the next tick (the Brackets row chosen while its set waits for a game).
+    pub fn redial(&mut self) {
+        self.dial_open = false;
+    }
+
     /// A game is waiting for its replay.
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
@@ -163,6 +168,54 @@ pub fn status_line(signed_in: bool, q: &Queue, dial_answer: i32, online_mode: i3
         }
     };
     format!("{} · {body}", s::LADDER)
+}
+
+/// What choosing the Ladder row does now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowPress {
+    Join,
+    Leave,
+    Nothing,
+}
+
+/// The Ladder row in Melee's Online menu: its hint (ASCII: the game letters only that; labels and data only) and what
+/// choosing it does. Idle or Cooldown: queue; Queued: leave.
+pub fn ladder_row(signed_in: bool, q: &Queue, dial_answer: i32, online_mode: i32, fault: Option<&str>) -> (String, RowPress) {
+    if let Some(f) = fault {
+        let press = if signed_in && matches!(q, Queue::Idle) { RowPress::Join } else { RowPress::Nothing };
+        return (f.to_string(), press);
+    }
+    if !signed_in {
+        return (s::SIGNED_OUT.to_string(), RowPress::Nothing);
+    }
+    match q {
+        Queue::Idle => (format!("{} - {} {}", s::IDLE, s::DRAFT_ROW_PRESS, s::QUEUE), RowPress::Join),
+        Queue::Cooldown { .. } => (format!("{} - {} {}", s::COOLDOWN, s::DRAFT_ROW_PRESS, s::QUEUE), RowPress::Join),
+        Queue::Queued { .. } => (format!("{} - {} {}", s::SEARCHING, s::DRAFT_ROW_PRESS, s::LEAVE_QUEUE), RowPress::Leave),
+        Queue::Waiting { opponent, .. } => (format!("{} {opponent}", s::WAITING_ON), RowPress::Nothing),
+        Queue::Matched(m) if m.event.is_some() => (s::IN_SET.to_string(), RowPress::Nothing),
+        Queue::Matched(m) => {
+            let mut t = format!("{} {} {} {}-{}", s::MATCHED, m.opponent, m.opponent_code, m.wins[0], m.wins[1]);
+            if m.ruleset.as_ref().is_some_and(|r| !r.direct_can_play()) {
+                t = format!("{t} - {}", s::RULESET);
+            } else if dial_answer == crate::abi::MU_DIRECT_SUGGESTED && online_mode < 0 {
+                t = format!("{t} - {}", s::DRAFT_DIRECT_HINT);
+            }
+            (t, RowPress::Nothing)
+        }
+    }
+}
+
+/// The Brackets row: enabled only while the site has this player in a bracket set (presence's `event`), its hint that
+/// set: the event's name, the opponent, the score. Choosing it dials the opponent again. Otherwise locked.
+pub fn brackets_row(q: &Queue) -> (String, bool) {
+    match q {
+        Queue::Matched(m) if m.event.is_some() => (
+            format!("{}: {} {} {}-{}", m.event.as_deref().unwrap_or_default(), m.opponent, m.opponent_code, m.wins[0], m.wins[1]),
+            true,
+        ),
+        _ => (s::DRAFT_BRACKETS_CLOSED.to_string(), false),
+    }
 }
 
 #[cfg(test)]
@@ -258,5 +311,28 @@ mod tests {
         assert_eq!(status_line(true, &Queue::Queued { joined_at: 0 }, 0, -1, None), "Ladder · Searching");
         assert_eq!(status_line(true, &matched(7, [1, 0]), 2, -1, None), "Ladder · Matched Bo BO#2 1-0 · Online > Direct");
         assert_eq!(status_line(true, &Queue::Idle, 0, -1, Some("Members only")), "Ladder · Members only");
+    }
+
+    #[test]
+    fn ladder_row_queues_and_leaves() {
+        assert_eq!(ladder_row(true, &Queue::Idle, 0, -1, None), ("Idle - A: Queue".into(), RowPress::Join));
+        assert_eq!(ladder_row(true, &Queue::Queued { joined_at: 0 }, 0, -1, None), ("Searching - A: Leave queue".into(), RowPress::Leave));
+        assert_eq!(ladder_row(true, &Queue::Cooldown { until: 9 }, 0, -1, None).1, RowPress::Join);
+        assert_eq!(ladder_row(false, &Queue::Idle, 0, -1, None), (s::SIGNED_OUT.into(), RowPress::Nothing));
+        let (t, p) = ladder_row(true, &matched(7, [1, 0]), crate::abi::MU_DIRECT_SUGGESTED, -1, None);
+        assert_eq!((t.as_str(), p), ("Matched Bo BO#2 1-0 - Online > Direct", RowPress::Nothing));
+        assert!(t.is_ascii() && t.len() <= 60);
+    }
+
+    #[test]
+    fn brackets_row_only_with_a_bracket_set() {
+        assert_eq!(brackets_row(&Queue::Idle), (s::DRAFT_BRACKETS_CLOSED.into(), false));
+        assert!(!brackets_row(&matched(7, [0, 0])).1);
+        let mut q = matched(7, [1, 1]);
+        if let Queue::Matched(m) = &mut q {
+            m.event = Some("Weekly 12".into());
+        }
+        assert_eq!(brackets_row(&q), ("Weekly 12: Bo BO#2 1-1".into(), true));
+        assert_eq!(ladder_row(true, &q, 0, -1, None).0, s::IN_SET);
     }
 }
